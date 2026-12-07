@@ -55,6 +55,12 @@ export class GeminiDailyQuotaError extends Error {}
 
 // After the main model hits its daily quota, skip it for a while instead of failing every turn first.
 let primaryExhaustedUntil = 0;
+// After the main model says it's busy (per-minute limit or overload), use the fallback for a minute.
+let primaryBusyUntil = 0;
+// The most one turn spends waiting out busy responses before telling the user to try again.
+const MAX_WAIT_PER_TURN_MS = 15_000;
+
+const isGeminiBusy = (err: unknown) => err instanceof GeminiApiError && (err.status === 429 || err.status === 503);
 
 let anthropic: Anthropic | null = null;
 function claudeClient() {
@@ -75,19 +81,28 @@ function geminiClient() {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** The free tier allows a few requests per minute; wait out short limits instead of failing the turn. */
-async function geminiGenerate(params: GenerateContentParameters) {
+/**
+ * The free tier allows a few requests per minute. Short limits are waited out, but only from the turn's
+ * shared wait budget, so a busy model can't stall a reply for minutes; past the budget the error is thrown.
+ */
+async function geminiGenerate(params: GenerateContentParameters, waitBudget: { ms: number }) {
   for (let attempt = 0; ; attempt++) {
+    const started = Date.now();
     try {
-      return await geminiClient().models.generateContent(params);
+      const res = await geminiClient().models.generateContent(params);
+      console.log(`[agent] gemini ${params.model} ok in ${Date.now() - started}ms (attempt ${attempt + 1})`);
+      return res;
     } catch (err) {
-      const retryable = err instanceof GeminiApiError && (err.status === 429 || err.status === 503);
-      if (!retryable) throw err;
+      const status = err instanceof GeminiApiError ? err.status : "error";
+      console.log(`[agent] gemini ${params.model} failed ${status} after ${Date.now() - started}ms (attempt ${attempt + 1})`);
+      if (!isGeminiBusy(err) || !(err instanceof GeminiApiError)) throw err;
       const hinted = /retry in ([\d.]+)s/i.exec(err.message)?.[1] ?? /"retryDelay":\s*"(\d+)s"/.exec(err.message)?.[1];
       const daily = /PerDay/i.test(err.message) || (hinted !== undefined && Number(hinted) > 90);
       if (daily) throw new GeminiDailyQuotaError(`Gemini's free daily quota for ${params.model} is used up.`);
-      if (attempt >= 3) throw err;
-      const waitMs = Math.min(65_000, (hinted ? Number(hinted) * 1000 : 15_000 * (attempt + 1)) + 500);
+      const waitMs = Math.min(65_000, (hinted ? Number(hinted) * 1000 : 5_000 * (attempt + 1)) + 500);
+      if (attempt >= 3 || waitMs > waitBudget.ms) throw err;
+      waitBudget.ms -= waitMs;
+      console.log(`[agent] waiting ${waitMs}ms before retrying ${params.model}`);
       await sleep(waitMs);
     }
   }
@@ -207,7 +222,11 @@ async function runTool(
   conversationId: string,
   events: AgentEvent[],
 ): Promise<ToolOutcome> {
-  const ok = (content: Record<string, unknown>): ToolOutcome => ({ content, isError: false });
+  const toolStarted = Date.now();
+  const ok = (content: Record<string, unknown>): ToolOutcome => {
+    console.log(`[agent] tool ${name} ok in ${Date.now() - toolStarted}ms`);
+    return { content, isError: false };
+  };
   const fail = (error: string): ToolOutcome => ({ content: { error }, isError: true });
 
   try {
@@ -319,6 +338,7 @@ function loadConversation(member: Member, conversationId: string, provider: Prov
 // ---------- the agent loop ----------
 
 export async function runAgentTurn(member: Member, conversationId: string, userText: string) {
+  const turnStarted = Date.now();
   const provider = aiProvider();
   const { stored, before } = loadConversation(member, conversationId, provider);
   const events: AgentEvent[] = [];
@@ -333,6 +353,7 @@ export async function runAgentTurn(member: Member, conversationId: string, userT
   } else {
     saveConversation(conversationId, member.id, JSON.stringify(stored));
   }
+  console.log(`[agent] turn done in ${Date.now() - turnStarted}ms (${provider}, ${events.length} events)`);
   return { text: result.text, events };
 }
 
@@ -430,7 +451,8 @@ async function geminiTurn(
   let text = "";
   // One model per turn (thought signatures are model-specific). If the main model's daily quota runs out,
   // the turn restarts on the fallback model, but only if nothing has been bought in this turn yet.
-  let model = Date.now() < primaryExhaustedUntil ? geminiFallbackModel() : geminiModel();
+  let model = Date.now() < Math.max(primaryExhaustedUntil, primaryBusyUntil) ? geminiFallbackModel() : geminiModel();
+  const waitBudget = { ms: MAX_WAIT_PER_TURN_MS };
   const turnStart = contents.length;
   const eventsStart = events.length;
 
@@ -446,12 +468,17 @@ async function geminiTurn(
       },
     };
     let response;
+    // Before any tool has run in this turn (so a restart repeats nothing), don't wait on a busy main model:
+    // move the turn to the fallback model instead.
+    const canSwitch = model === geminiModel() && model !== geminiFallbackModel() && events.length === eventsStart;
     try {
-      response = await geminiGenerate(params);
+      response = await geminiGenerate(params, canSwitch ? { ms: 0 } : waitBudget);
     } catch (err) {
-      const boughtThisTurn = events.slice(eventsStart).some((e) => e.type === "purchase");
-      if (!(err instanceof GeminiDailyQuotaError) || model === geminiFallbackModel() || boughtThisTurn) throw err;
-      primaryExhaustedUntil = Date.now() + 60 * 60 * 1000;
+      const daily = err instanceof GeminiDailyQuotaError;
+      if (!(daily || isGeminiBusy(err)) || !canSwitch) throw err;
+      if (daily) primaryExhaustedUntil = Date.now() + 60 * 60 * 1000;
+      else primaryBusyUntil = Date.now() + 60 * 1000;
+      console.log(`[agent] switching to ${geminiFallbackModel()} (${daily ? "daily quota" : "busy"})`);
       model = geminiFallbackModel();
       contents.length = turnStart;
       events.length = eventsStart;

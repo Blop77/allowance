@@ -53,14 +53,22 @@ const geminiFallbackModel = () => process.env.GEMINI_FALLBACK_MODEL || "gemini-3
 /** Thrown when a Gemini model's free daily quota is used up (waiting a minute won't help). */
 export class GeminiDailyQuotaError extends Error {}
 
+/** Thrown when a Gemini call takes too long; an overloaded model can hang for minutes before failing. */
+export class GeminiTimeoutError extends Error {}
+
 // After the main model hits its daily quota, skip it for a while instead of failing every turn first.
 let primaryExhaustedUntil = 0;
-// After the main model says it's busy (per-minute limit or overload), use the fallback for a minute.
+// After the main model is busy (per-minute limit, overload or a hung request), use the fallback for a while.
 let primaryBusyUntil = 0;
+const PRIMARY_BUSY_FOR_MS = 30 * 60 * 1000;
+// How long one Gemini call may take: short while the turn can still move to the fallback model.
+const SWITCHABLE_CALL_TIMEOUT_MS = 15_000;
+const CALL_TIMEOUT_MS = 45_000;
 // The most one turn spends waiting out busy responses before telling the user to try again.
 const MAX_WAIT_PER_TURN_MS = 15_000;
 
-const isGeminiBusy = (err: unknown) => err instanceof GeminiApiError && (err.status === 429 || err.status === 503);
+const isGeminiBusy = (err: unknown) =>
+  err instanceof GeminiTimeoutError || (err instanceof GeminiApiError && (err.status === 429 || err.status === 503));
 
 let anthropic: Anthropic | null = null;
 function claudeClient() {
@@ -85,16 +93,19 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * The free tier allows a few requests per minute. Short limits are waited out, but only from the turn's
  * shared wait budget, so a busy model can't stall a reply for minutes; past the budget the error is thrown.
  */
-async function geminiGenerate(params: GenerateContentParameters, waitBudget: { ms: number }) {
+async function geminiGenerate(params: GenerateContentParameters, waitBudget: { ms: number }, timeoutMs: number) {
   for (let attempt = 0; ; attempt++) {
     const started = Date.now();
     try {
-      const res = await geminiClient().models.generateContent(params);
+      const signal = AbortSignal.timeout(timeoutMs);
+      const res = await geminiClient().models.generateContent({ ...params, config: { ...params.config, abortSignal: signal } });
       console.log(`[agent] gemini ${params.model} ok in ${Date.now() - started}ms (attempt ${attempt + 1})`);
       return res;
     } catch (err) {
-      const status = err instanceof GeminiApiError ? err.status : "error";
+      const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+      const status = timedOut ? "timeout" : err instanceof GeminiApiError ? err.status : "error";
       console.log(`[agent] gemini ${params.model} failed ${status} after ${Date.now() - started}ms (attempt ${attempt + 1})`);
+      if (timedOut) throw new GeminiTimeoutError(`${params.model} took longer than ${timeoutMs / 1000}s.`);
       if (!isGeminiBusy(err) || !(err instanceof GeminiApiError)) throw err;
       const hinted = /retry in ([\d.]+)s/i.exec(err.message)?.[1] ?? /"retryDelay":\s*"(\d+)s"/.exec(err.message)?.[1];
       const daily = /PerDay/i.test(err.message) || (hinted !== undefined && Number(hinted) > 90);
@@ -472,12 +483,19 @@ async function geminiTurn(
     // move the turn to the fallback model instead.
     const canSwitch = model === geminiModel() && model !== geminiFallbackModel() && events.length === eventsStart;
     try {
-      response = await geminiGenerate(params, canSwitch ? { ms: 0 } : waitBudget);
+      response = await geminiGenerate(
+        params,
+        canSwitch ? { ms: 0 } : waitBudget,
+        canSwitch ? SWITCHABLE_CALL_TIMEOUT_MS : CALL_TIMEOUT_MS,
+      );
     } catch (err) {
       const daily = err instanceof GeminiDailyQuotaError;
+      // Remember a busy main model even mid-turn, so the next turn starts on the fallback.
+      if (model === geminiModel() && model !== geminiFallbackModel()) {
+        if (daily) primaryExhaustedUntil = Date.now() + 60 * 60 * 1000;
+        else if (isGeminiBusy(err)) primaryBusyUntil = Date.now() + PRIMARY_BUSY_FOR_MS;
+      }
       if (!(daily || isGeminiBusy(err)) || !canSwitch) throw err;
-      if (daily) primaryExhaustedUntil = Date.now() + 60 * 60 * 1000;
-      else primaryBusyUntil = Date.now() + 60 * 1000;
       console.log(`[agent] switching to ${geminiFallbackModel()} (${daily ? "daily quota" : "busy"})`);
       model = geminiFallbackModel();
       contents.length = turnStart;
